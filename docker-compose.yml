@@ -1,0 +1,30 @@
+# MySQL (and optional Redis) for local development. The Flask app itself runs on the
+# host, because the MetaTrader5 package needs a Windows MT5 terminal.
+name: trading-crm
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: trading_crm
+      MYSQL_USER: crm
+      MYSQL_PASSWORD: crm
+      MYSQL_ROOT_PASSWORD: root
+    ports:
+      - "127.0.0.1:3307:3306"   # bound to localhost only, never exposed publicly
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7
+    profiles: ["redis"]
+    ports:
+      - "127.0.0.1:6380:6379"
+
+volumes:
+  mysql-data:

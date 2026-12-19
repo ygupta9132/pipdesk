@@ -1,0 +1,18 @@
+Flask>=3.0,<4
+Flask-SQLAlchemy>=3.1,<4
+SQLAlchemy>=2.0,<2.2
+Flask-Migrate>=4.0,<5
+Flask-SocketIO>=5.3,<6
+simple-websocket>=1.0
+PyMySQL>=1.1
+cryptography>=42
+pydantic>=2.6,<3
+email-validator>=2.1
+python-dotenv>=1.0
+
+# Only needed when REDIS_URL is set (Socket.IO message queue across processes).
+redis>=5
+
+# The official MetaTrader 5 package exists for Windows only. On Linux and macOS
+# the app runs in MT5_MODE=mock, which needs nothing extra.
+MetaTrader5>=5.0.45; sys_platform == "win32"
