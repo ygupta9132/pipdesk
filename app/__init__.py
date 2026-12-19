@@ -27,7 +27,9 @@ def create_app(config_object: type[Config] | None = None) -> Flask:
     migrate.init_app(app, db)
 
     from . import models  # noqa: F401  registers the tables
+    from .services.mt5 import build_mt5_client
 
+    app.extensions["mt5_client"] = build_mt5_client(app.config)
     return app
 
 def _configure_logging(app: Flask) -> None:
