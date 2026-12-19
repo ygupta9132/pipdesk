@@ -53,11 +53,13 @@ def create_app(config_object: type[Config] | None = None) -> Flask:
         max_symbols=app.config["MAX_SYMBOLS_PER_CLIENT"],
     )
 
+    from .cli import register_cli
     from .routes import register_blueprints
     from .utils.errors import register_error_handlers
 
     register_error_handlers(app)
     register_blueprints(app)
+    register_cli(app)
     return app
 
 
