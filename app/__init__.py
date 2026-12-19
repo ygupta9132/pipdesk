@@ -114,3 +114,5 @@ def _check_settings(app: Flask) -> None:
         raise RuntimeError("COMMISSION_BASIS must be 'per_deal' or 'opening_only'")
     if app.config["COMMISSION_PER_LOT"] < 0:
         raise RuntimeError("COMMISSION_PER_LOT cannot be negative")
+    if app.config["COPIER_MAX_ATTEMPTS"] < 1 or app.config["COPIER_INTERVAL_SECONDS"] <= 0:
+        raise RuntimeError("COPIER_MAX_ATTEMPTS must be at least 1 and COPIER_INTERVAL_SECONDS above 0")

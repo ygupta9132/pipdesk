@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, current_app, jsonify
 
 from ..services import broker_account_service, trade_sync_service
 from ..services.mt5 import get_mt5_client
+from ..utils.crypto import SecretDecryptionError
 from ..utils.errors import ApiError
 
 bp = Blueprint("broker_accounts", __name__, url_prefix="/api/broker-accounts")
@@ -12,6 +13,20 @@ bp = Blueprint("broker_accounts", __name__, url_prefix="/api/broker-accounts")
 @bp.get("/<int:account_id>")
 def get_broker_account(account_id: int):
     return jsonify(broker_account_service.get_broker_account(account_id).to_dict())
+
+
+@bp.get("/<int:account_id>/positions")
+def list_open_positions(account_id: int):
+    """The account's open positions, read live from MT5 (not stored)."""
+    account = broker_account_service.get_broker_account(account_id)
+    try:
+        creds = broker_account_service.credentials_for(account)
+    except SecretDecryptionError as exc:
+        raise ApiError(str(exc), status=500, code="credentials_unreadable") from exc
+    positions = get_mt5_client().get_positions(creds)    # MT5 errors map to 502/503
+    offset = current_app.config["MT5_SERVER_UTC_OFFSET_HOURS"]
+    items = [p.to_dict(offset) for p in sorted(positions, key=lambda p: p.ticket)]
+    return jsonify({"broker_account_id": account_id, "items": items, "total": len(items)})
 
 
 @bp.post("/<int:account_id>/sync")

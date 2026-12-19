@@ -11,13 +11,23 @@ from decimal import Decimal
 
 import pytest
 
-from app.services.mt5.base import Credentials, Mt5Error, Mt5LoginFailed, Mt5Unavailable
+from app.services.mt5.base import (
+    Credentials,
+    Mt5Error,
+    Mt5LoginFailed,
+    Mt5OrderRejected,
+    Mt5Unavailable,
+    Position,
+)
 from app.services.mt5.real import RealMt5Client
 
 TradeDeal = namedtuple("TradeDeal", "ticket order time type entry position_id volume price "
                                     "commission swap profit symbol")
 TickRow = namedtuple("TickRow", "time bid ask")
 TerminalInfo = namedtuple("TerminalInfo", "connected")
+TradePosition = namedtuple("TradePosition", "ticket time type magic volume price_open symbol comment")
+SymbolInfo = namedtuple("SymbolInfo", "volume_min volume_max volume_step filling_mode visible")
+OrderSendResult = namedtuple("OrderSendResult", "retcode deal order volume price comment")
 
 CREDS = Credentials(login=5012345, password="pw", server="Demo-Server")
 WINDOW = (datetime(2026, 12, 1, tzinfo=timezone.utc), datetime(2026, 12, 19, tzinfo=timezone.utc))
@@ -32,6 +42,10 @@ class FakeModule:
         self.error = (1, "Success")
         self.ticks = {"EURUSD": TickRow(1766140000, 1.0851, 1.0852)}
         self.selected = set()
+        self.positions = ()
+        self.symbols = {"EURUSD": SymbolInfo(0.01, 100.0, 0.01, 2, True)}   # 2 = IOC only
+        self.sent = []
+        self.order_result = OrderSendResult(10009, 777, 555, 0.5, 1.0852, "Request executed")
 
     def initialize(self, *args, **kwargs):
         self.calls.append(("initialize", args, kwargs))
@@ -55,6 +69,16 @@ class FakeModule:
     def symbol_select(self, symbol, enable):
         self.selected.add(symbol)
         return symbol in self.ticks
+
+    def positions_get(self):
+        return self.positions
+
+    def symbol_info(self, symbol):
+        return self.symbols.get(symbol)
+
+    def order_send(self, request):
+        self.sent.append(request)
+        return self.order_result
 
     def terminal_info(self):
         return TerminalInfo(connected=True)
@@ -176,3 +200,96 @@ def test_missing_package_gives_a_clear_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "MetaTrader5", None)   # makes the import fail
     with pytest.raises(Mt5Unavailable, match="Windows only"):
         RealMt5Client()
+
+
+# ---------------------------------------------------------------------- trading (the copier)
+
+def _position(ticket=42, **kw):
+    base = dict(ticket=ticket, time=1766140000, type=0, magic=7300001, volume=0.3,
+                price_open=1.08512, symbol="EURUSD", comment="cp1:9")
+    base.update(kw)
+    return TradePosition(**base)
+
+
+def test_positions_are_mapped_to_exact_decimals(client, module):
+    module.positions = (_position(42), _position(43, type=1, volume=1.1, magic=0, comment=""))
+    positions = client.get_positions(CREDS)
+    assert [(p.ticket, p.side, p.volume) for p in positions] == [
+        (42, "buy", Decimal("0.3")), (43, "sell", Decimal("1.1"))]
+    assert positions[0].magic == 7300001 and positions[0].comment == "cp1:9"
+
+
+def test_no_positions_and_a_positions_error(client, module):
+    module.positions = None
+    module.error = (1, "Success")
+    assert client.get_positions(CREDS) == []
+    module.error = (-10004, "No IPC connection")
+    with pytest.raises(Mt5Error):
+        client.get_positions(CREDS)
+
+
+def test_symbol_volume_limits(client):
+    spec = client.get_symbol_spec(CREDS, "EURUSD")
+    assert (spec.volume_min, spec.volume_max, spec.volume_step) == (
+        Decimal("0.01"), Decimal("100.0"), Decimal("0.01"))
+    assert client.get_symbol_spec(CREDS, "NOPE") is None
+
+
+def test_a_buy_is_sent_at_the_ask_as_a_market_order(client, module):
+    result = client.open_position(CREDS, symbol="EURUSD", side="buy", volume=Decimal("0.5"),
+                                  magic=7300001, comment="cp1:9")
+    [request] = module.sent
+    assert request["action"] == 1 and request["type"] == 0         # TRADE_ACTION_DEAL, BUY
+    assert request["price"] == 1.0852 and request["volume"] == 0.5
+    assert (request["magic"], request["comment"], request["deviation"]) == (7300001, "cp1:9", 20)
+    assert request["type_filling"] == 1                            # IOC, what the symbol accepts
+    assert "position" not in request
+    assert (result.order, result.volume) == (555, Decimal("0.5"))
+
+
+def test_a_sell_is_sent_at_the_bid(client, module):
+    client.open_position(CREDS, symbol="EURUSD", side="sell", volume=Decimal("0.5"), magic=1, comment="")
+    assert module.sent[0]["type"] == 1 and module.sent[0]["price"] == 1.0851
+
+
+@pytest.mark.parametrize("filling_mode, expected", [(1, 0), (3, 0), (2, 1), (0, 2)])
+def test_the_filling_type_follows_the_symbol(client, module, filling_mode, expected):
+    module.symbols["EURUSD"] = SymbolInfo(0.01, 100.0, 0.01, filling_mode, True)
+    client.open_position(CREDS, symbol="EURUSD", side="buy", volume=Decimal("0.1"), magic=1, comment="")
+    assert module.sent[0]["type_filling"] == expected
+
+
+def test_closing_a_buy_sells_at_the_bid_against_that_position(client, module):
+    position = Position(ticket=42, symbol="EURUSD", type=0, volume=Decimal("0.3"),
+                        price_open=Decimal("1.08"), time=0, magic=7300001, comment="cp1:9")
+    client.close_position(CREDS, position, Decimal("0.1"), magic=7300001, comment="cp1:9")
+    [request] = module.sent
+    assert (request["position"], request["type"], request["price"], request["volume"]) == (42, 1, 1.0851, 0.1)
+
+
+def test_a_refused_order_raises_with_its_retcode(client, module):
+    module.order_result = OrderSendResult(10018, 0, 0, 0.0, 0.0, "Market closed")
+    with pytest.raises(Mt5OrderRejected) as info:
+        client.open_position(CREDS, symbol="EURUSD", side="buy", volume=Decimal("0.1"), magic=1, comment="")
+    assert info.value.retcode == 10018 and "Market closed" in str(info.value)
+
+
+def test_an_order_that_never_reaches_the_server_raises_and_reconnects(client, module):
+    module.order_result = None
+    module.error = (-2, "Invalid arguments")
+    with pytest.raises(Mt5Error, match="order_send failed"):
+        client.open_position(CREDS, symbol="EURUSD", side="buy", volume=Decimal("0.1"), magic=1, comment="")
+    assert module.count("shutdown") == 1
+
+
+def test_an_unknown_symbol_is_refused_before_sending(client, module):
+    with pytest.raises(Mt5OrderRejected):
+        client.open_position(CREDS, symbol="NOPE", side="buy", volume=Decimal("0.1"), magic=1, comment="")
+    assert module.sent == []
+
+
+def test_trading_logs_in_as_the_account_first(client, module):
+    other = Credentials(login=999, password="x", server="Demo-Server")
+    client.get_positions(CREDS)
+    client.open_position(other, symbol="EURUSD", side="buy", volume=Decimal("0.1"), magic=1, comment="")
+    assert [c[1] for c in module.calls if c[0] == "login"] == [CREDS.login, 999]

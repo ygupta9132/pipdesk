@@ -4,6 +4,7 @@ Client -> server
     subscribe              {"symbols": ["EURUSD", "XAUUSD"]}
     unsubscribe            {"symbols": ["EURUSD"]}   (omit symbols to drop all)
     subscribe_commissions  {"user_id": 3}   or   {}  for every user's commissions
+    subscribe_copier       {"copy_link_id": 2}   or   {}  for every copy link
 
 Server -> client
     connected              {"sid": "..."}
@@ -12,6 +13,7 @@ Server -> client
     market_data            {"symbol", "bid", "ask", "spread", "time"}   every second
     market_data_error      {"symbol", "error"}       the terminal is unreachable
     commission_created     the commission, see Commission.to_dict()
+    copier_update          {"action", "copy"}   the trade copier opened, closed... a copy
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from flask_socketio import emit, join_room, leave_room
 from ..extensions import socketio
 from ..live_data.market_feed import SubscriptionError, symbol_room
 from ..services.mt5.base import Mt5Error
-from .notifications import ALL_COMMISSIONS_ROOM, user_room
+from .notifications import ALL_COMMISSIONS_ROOM, ALL_COPIER_ROOM, copy_link_room, user_room
 
 
 def _feed():
@@ -87,3 +89,17 @@ def on_subscribe_commissions(data=None):
         return
     join_room(user_room(user_id))
     emit("commissions_subscribed", {"scope": "user", "user_id": user_id})
+
+
+@socketio.on("subscribe_copier")
+def on_subscribe_copier(data=None):
+    link_id = (data or {}).get("copy_link_id") if isinstance(data, dict) else None
+    if link_id is None:
+        join_room(ALL_COPIER_ROOM)
+        emit("copier_subscribed", {"scope": "all"})
+        return
+    if isinstance(link_id, bool) or not isinstance(link_id, int) or link_id <= 0:
+        emit("subscription_error", {"error": "copy_link_id must be a positive integer."})
+        return
+    join_room(copy_link_room(link_id))
+    emit("copier_subscribed", {"scope": "link", "copy_link_id": link_id})

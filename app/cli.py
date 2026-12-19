@@ -18,6 +18,19 @@ def register_cli(app: Flask) -> None:
 
         click.echo(json.dumps(SyncWorker(app, 0).run_once(), indent=2))
 
+    @app.cli.command("copy-trades")
+    def copy_trades():
+        """Run the trade copier once over every copy link (live mode)."""
+        from .workers.copier_worker import CopierWorker
+
+        if app.config["MT5_MODE"] == "mock":
+            # The simulated terminal lives inside the server process. This process
+            # would see empty accounts and wrongly mark every open copy as closed.
+            raise click.ClickException(
+                "In mock mode the copier runs inside the server (python run.py), or via "
+                "POST /api/copy-links/<id>/run. This command is for live mode.")
+        click.echo(json.dumps(CopierWorker(app, 0).run_once(), indent=2))
+
     @app.cli.command("calculate-commissions")
     def calculate():
         """Charge every trade that has no commission yet."""

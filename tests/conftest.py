@@ -78,5 +78,22 @@ def make_account(client):
     return _make
 
 
+@pytest.fixture
+def make_link(client):
+    """A copy link. With start=True its first run happens now, so copying has begun."""
+    def _make(master_id, slave_id, multiplier="1.00", start=True):
+        response = client.post("/api/copy-links", json={
+            "master_account_id": master_id, "slave_account_id": slave_id,
+            "volume_multiplier": multiplier,
+        })
+        assert response.status_code == 201, response.get_json()
+        link = response.get_json()
+        if start:
+            run = client.post(f"/api/copy-links/{link['id']}/run")
+            assert run.status_code == 200, run.get_json()
+        return link
+    return _make
+
+
 def events_named(received: list[dict], name: str) -> list:
     return [event["args"][0] for event in received if event["name"] == name]

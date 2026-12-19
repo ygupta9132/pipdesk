@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TypeVar
+from decimal import Decimal
+from typing import Literal, TypeVar
 
 from flask import request
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, ValidationError, model_validator
 
 from .errors import BadRequest, ValidationFailed
 
@@ -46,6 +47,48 @@ class TradeQuery(Pagination):
 class CommissionQuery(Pagination):
     user_id: int | None = Field(default=None, gt=0)
     broker_account_id: int | None = Field(default=None, gt=0)
+
+
+class CopyLinkCreate(Schema):
+    master_account_id: int = Field(gt=0)
+    slave_account_id: int = Field(gt=0)
+    volume_multiplier: Decimal = Field(default=Decimal("1.00"), gt=0, le=100, decimal_places=2)
+
+    @model_validator(mode="after")
+    def _two_different_accounts(self):
+        if self.master_account_id == self.slave_account_id:
+            raise ValueError("master_account_id and slave_account_id must be different accounts")
+        return self
+
+
+class CopyLinkUpdate(Schema):
+    is_active: StrictBool | None = None
+    volume_multiplier: Decimal | None = Field(default=None, gt=0, le=100, decimal_places=2)
+
+    @model_validator(mode="after")
+    def _something_to_change(self):
+        if self.is_active is None and self.volume_multiplier is None:
+            raise ValueError("send is_active and/or volume_multiplier")
+        return self
+
+
+class CopyLinkQuery(Pagination):
+    master_account_id: int | None = Field(default=None, gt=0)
+    slave_account_id: int | None = Field(default=None, gt=0)
+
+
+class CopiedPositionQuery(Pagination):
+    status: Literal["pending", "open", "closed", "skipped", "failed"] | None = None
+
+
+class SimulatedOrder(Schema):
+    symbol: str = Field(min_length=1, max_length=32)
+    side: Literal["buy", "sell"]
+    volume: Decimal = Field(gt=0, le=100, decimal_places=2)
+
+
+class SimulatedClose(Schema):
+    volume: Decimal | None = Field(default=None, gt=0, le=100, decimal_places=2)   # omit: close all
 
 
 def _details(exc: ValidationError) -> list[dict]:

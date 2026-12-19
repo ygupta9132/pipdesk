@@ -2,7 +2,8 @@
 
 A mini trading CRM backend in Flask: users and their MetaTrader 5 broker accounts,
 trade history synced from MT5 into MySQL without duplicates, a commission engine at
-$5 per lot, and live market data plus commission notifications over WebSockets.
+$5 per lot, and live market data plus commission notifications over WebSockets. The
+bonus task is included: a master-slave trade copier.
 
 **Runs without MetaTrader installed.** `MT5_MODE=mock` (the default) swaps in a
 simulated MT5 terminal, so everything below works on any OS. `MT5_MODE=live` uses the
@@ -18,6 +19,7 @@ official `MetaTrader5` package against a real terminal on Windows.
 | $5 per lot commission engine | `app/services/commission_service.py` |
 | `commission_created` WebSocket event | `app/sockets/notifications.py` |
 | Periodic sync + commission worker | `app/workers/` |
+| **Bonus:** master-slave trade copier | `app/services/trade_copier.py`, `app/workers/copier_worker.py`, `app/routes/copy_links.py` |
 
 ---
 
@@ -81,17 +83,19 @@ app/
   __init__.py        create_app(): config, extensions, MT5 client, routes, sockets, CLI
   config.py          every setting comes from the environment
   extensions.py      db, migrate, socketio
-  models/            User, BrokerAccount, Trade, Commission
+  models/            User, BrokerAccount, Trade, Commission, CopyLink, CopiedPosition
   routes/            REST blueprints (thin: parse input, call a service, return JSON)
+                     simulator.py: trade by hand on the simulated terminal (mock mode only)
   services/          business logic
     mt5/             Mt5Client interface, RealMt5Client (MetaTrader5), FakeMt5Client
-  workers/           the periodic sync + commission job
+    trade_copier.py  the bonus trade copier
+  workers/           the periodic sync + commission job, and the copier loop
   live_data/         MarketFeed: subscriptions and the 1-second broadcaster
   sockets/           Socket.IO event handlers and notifications
   utils/             errors, validation (pydantic), encryption, time
   static/demo.html   browser client for the WebSocket feed
 migrations/          Alembic (Flask-Migrate)
-tests/               99 tests
+tests/               166 tests
 run.py               entry point: app + background loops + HTTP/WebSocket server
 ```
 
@@ -103,6 +107,7 @@ run.py               entry point: app + background loops + HTTP/WebSocket server
 
  sync worker (every N s):  sync_all --> calculate_commissions --> commission_created
  market feed (every 1 s):  get_tick per subscribed symbol --> market_data to that symbol's room
+ copier (every 2 s):       master positions vs slave copies --> open / close copies --> copier_update
 ```
 
 **Everything depends on the `Mt5Client` interface, never on the MetaTrader5 package.**
@@ -119,6 +124,8 @@ without a broker account. The package is imported lazily, only in live mode.
 | `broker_accounts` | `user_id`, `login`, `server`, `password_encrypted`, `is_active`, `last_synced_at`, `last_sync_status`, `last_sync_error` | unique `(login, server)`; password encrypted at rest |
 | `trades` | `broker_account_id`, `deal_ticket`, `symbol`, `side`, `entry`, `volume`, `price`, `profit`, `executed_at` | **unique `(broker_account_id, deal_ticket)`**: the duplicate guard |
 | `commissions` | **`trade_id`**, `broker_account_id`, `lots`, `rate_per_lot`, `amount` | **unique `trade_id`**: one commission per trade |
+| `copy_links` | `master_account_id`, `slave_account_id`, `volume_multiplier`, `is_active`, `copying_since`, `last_run_status` | unique `(master, slave)`; CHECK master is not the slave and the multiplier is above 0 |
+| `copied_positions` | `copy_link_id`, `master_position_id`, `slave_position_id`, `status`, `reason`, `master_volume`, `slave_volume`, `multiplier`, `attempts` | **unique `(copy_link_id, master_position_id)`**: a master position is copied at most once per link |
 
 - **A trade is an MT5 deal.** MT5 has orders (requests), deals (executions) and positions
   (what is open). A deal is what was actually traded, so it is what a commission is
@@ -152,7 +159,21 @@ All bodies are JSON. List endpoints take `limit` (1-100, default 20) and `offset
 | POST | `/api/commissions/calculate` | Charge every uncharged trade; optional `{broker_account_id}` | 200 |
 | GET | `/api/commissions` | Commissions; filters `user_id`, `broker_account_id` | 200 |
 | GET | `/api/users/<id>/commissions/summary` | Count, total lots and total amount | 200 |
+| GET | `/api/broker-accounts/<id>/positions` | The account's open positions, read live from MT5 | 200 |
 | GET | `/api/health` | Database and MT5 status (503 when degraded) | 200 |
+
+**Trade copier (bonus)**
+
+| Method | Path | Purpose | Success |
+|---|---|---|---|
+| POST | `/api/copy-links` | Copy one account onto another `{master_account_id, slave_account_id, volume_multiplier}` | 201 + `Location` |
+| GET | `/api/copy-links` | Links; filters `master_account_id`, `slave_account_id` | 200 |
+| GET | `/api/copy-links/<id>` | One link, with its last run's status | 200 |
+| PATCH | `/api/copy-links/<id>` | Pause or resume `{is_active}`, or change `{volume_multiplier}` for new copies | 200 |
+| POST | `/api/copy-links/<id>/run` | Run the copier for this link now | 200 |
+| GET | `/api/copy-links/<id>/positions` | What it copied; filter `status` | 200 |
+| POST | `/api/simulator/accounts/<id>/positions` | Mock mode only: open a position by hand `{symbol, side, volume}` | 201 |
+| POST | `/api/simulator/accounts/<id>/positions/<ticket>/close` | Mock mode only: close it, or part of it `{volume}` | 200 |
 
 A sync answers with what it did:
 
@@ -178,6 +199,7 @@ Every error has the same shape, and clients branch on `code`:
 | 405 | `method_not_allowed` | wrong HTTP method |
 | 409 | `conflict` | duplicate email or account, or a sync already running |
 | 422 | `validation_failed` | a field is invalid or unknown (unknown fields are rejected, not ignored) |
+| 422 | `order_rejected` | the simulated trade server refused a simulator order (unknown symbol, bad volume) |
 | 502 | `mt5_login_failed` / `mt5_error` | the terminal rejected the login or the request |
 | 503 | `mt5_unavailable` | the terminal cannot be reached |
 | 500 | `credentials_unreadable` | a stored broker password cannot be decrypted with the current key |
@@ -196,6 +218,7 @@ Connect to the same host and port with any Socket.IO client.
 | `subscribe` | `{"symbols": ["EURUSD", "XAUUSD"]}` | join those symbols' rooms (unknown symbols are rejected) |
 | `unsubscribe` | `{"symbols": ["EURUSD"]}`, or `{}` for all | leave them |
 | `subscribe_commissions` | `{"user_id": 1}`, or `{}` for every user | receive `commission_created` |
+| `subscribe_copier` | `{"copy_link_id": 1}`, or `{}` for every link | receive `copier_update` |
 
 **Server to client**
 
@@ -206,6 +229,8 @@ Connect to the same host and port with any Socket.IO client.
 | `market_data` | `{"symbol": "XAUUSD", "bid": 2348.63, "ask": 2348.88, "spread": 0.25, "time": "2026-12-19T10:13:40Z"}`, every second |
 | `market_data_error` | `{"symbol", "error"}` when the terminal is unreachable |
 | `commission_created` | `{"id", "trade_id", "broker_account_id", "user_id", "symbol", "lots", "rate_per_lot", "amount", "currency", "created_at"}` |
+| `copier_update` | `{"action", "copy"}`: `action` is `opened`, `partially_closed`, `closed`, `adopted`, `skipped`, `failed` or `close_failed`; `copy` is the `copied_positions` row |
+| `commissions_subscribed`, `copier_subscribed` | `{"scope": ...}`, confirming a subscription |
 | `subscription_error` | `{"error": "..."}` |
 
 **One broadcaster, not one per client.** A single loop reads each *subscribed* symbol's
@@ -260,7 +285,10 @@ logged and the loop carries on. The same work is available on demand:
 flask --app run sync-trades              # one sync + commission cycle
 flask --app run calculate-commissions
 flask --app run seed-demo                # a demo user and account
+flask --app run copy-trades              # one copier pass (live mode; see the copier section)
 ```
+
+The trade copier has its own loop, every `COPIER_INTERVAL_SECONDS` (2 s), described below.
 
 ---
 
@@ -271,10 +299,11 @@ pytest                                                     # in-memory SQLite, a
 TEST_DATABASE_URL="mysql+pymysql://crm:crm@127.0.0.1:3307/trading_crm_test" pytest   # real MySQL
 ```
 
-99 tests, all passing on SQLite and on MySQL 8.4, on Windows with Python 3.14 and on Linux
+166 tests, all passing on SQLite and on MySQL 8.4, on Windows with Python 3.14 and on Linux
 with Python 3.11. They cover the APIs and their errors, sync de-duplication (re-sync,
 overlap, late deals, concurrent sync), the commission rules and idempotency, the
-WebSocket events, the worker, and `RealMt5Client` itself, driven by a stand-in for the
+WebSocket events, the workers, the trade copier (every rule below, crash recovery
+included), and `RealMt5Client` itself, orders included, driven by a stand-in for the
 MetaTrader5 module so it is tested without a terminal.
 
 ## Configuration
@@ -295,6 +324,11 @@ See `.env.example`. The main settings:
 | `SYNC_INITIAL_LOOKBACK_DAYS` | `30` | history fetched on an account's first sync |
 | `MARKET_DATA_INTERVAL_SECONDS` | `1` | broadcast period |
 | `REDIS_URL` | unset | Socket.IO message queue, needed only if events are emitted from another process |
+| `COPIER_ENABLED` | `true` | run the trade copier loop (with no copy links it does nothing) |
+| `COPIER_INTERVAL_SECONDS` | `2` | copier period |
+| `COPIER_MAGIC` | `7300001` | magic number on every copy order, so the copier recognises its own positions |
+| `COPIER_MAX_DELAY_SECONDS` | `300` | master positions older than this are not copied |
+| `COPIER_MAX_ATTEMPTS` | `3` | tries per master position before a refused copy order is given up |
 
 ---
 
@@ -312,15 +346,105 @@ See `.env.example`. The main settings:
   which is fine for this assignment. When a WebSocket client disconnects it may log one
   harmless `Bad request syntax` line. In production I would put the API on Linux behind
   gunicorn and keep only a thin MT5 bridge on the Windows machine.
-- **Deals, not positions.** The CRM records executions. Open positions could be added with
-  `positions_get()` for a live exposure view.
+- **Deals, not positions.** The CRM stores executions. Open positions are read live from
+  MT5 (`GET /api/broker-accounts/<id>/positions`), not stored.
 
-## Bonus: trade copier
+## Bonus: master-slave trade copier
 
-Not implemented in this version.
+Copies every new position opened on a master account onto one or more slave accounts, at
+a volume multiplier, and keeps each copy in step with its master position until it closes.
+
+### Try it (mock mode)
+
+With the server running and user 1 with broker account 1 from the quick start:
+
+```bash
+# A second account, and a link: account 2 copies account 1 at half the volume
+curl -X POST localhost:5000/api/users -H "Content-Type: application/json" \
+     -d '{"name": "Ravi Iyer", "email": "ravi@example.com"}'
+curl -X POST localhost:5000/api/users/2/broker-accounts -H "Content-Type: application/json" \
+     -d '{"login": 5012346, "password": "demo", "server": "Demo-Server"}'
+curl -X POST localhost:5000/api/copy-links -H "Content-Type: application/json" \
+     -d '{"master_account_id": 1, "slave_account_id": 2, "volume_multiplier": 0.5}'
+
+# Trade on the master as its trader would (simulator endpoint, mock mode only)
+curl -X POST localhost:5000/api/simulator/accounts/1/positions -H "Content-Type: application/json" \
+     -d '{"symbol": "XAUUSD", "side": "buy", "volume": 1}'
+
+# About 2 seconds later the slave holds 0.50 lots of XAUUSD
+curl localhost:5000/api/broker-accounts/2/positions
+curl localhost:5000/api/copy-links/1/positions
+
+# Close part of the master position, then the rest: the copy follows each time.
+# <ticket> is the "ticket" from the response that opened the position.
+curl -X POST localhost:5000/api/simulator/accounts/1/positions/<ticket>/close \
+     -H "Content-Type: application/json" -d '{"volume": 0.4}'
+curl -X POST localhost:5000/api/simulator/accounts/1/positions/<ticket>/close
+```
+
+On http://127.0.0.1:5000/, **Listen for the trade copier** shows each `copier_update` as it happens.
+
+### How it works
+
+Every `COPIER_INTERVAL_SECONDS`, for each link, the copier reads the master's open positions
+and the slave's, and fixes the difference:
+
+| On the master | On the slave |
+|---|---|
+| a new position | open a copy: master volume x multiplier, rounded down to the symbol's lot step |
+| part of a position closed | close the same share of the copy |
+| a position closed | close the copy |
+
+- **It compares states, it does not replay events.** So a run is idempotent (a second run
+  in a row changes nothing), and after downtime the copier catches up by itself: whatever
+  it missed is just more difference to fix. Closes run before opens, so exposure goes down
+  before it goes up.
+- **Nothing is copied twice, three layers deep.** (1) The unique key
+  `(copy_link_id, master_position_id)`, and the row is committed as `pending` *before* the
+  order is sent: claim first, then act. (2) Every copy order carries the copier's magic
+  number and a tag in its comment, `cp<link>:<master position>`. If the process dies after
+  sending an order but before saving the result, the next run finds the tagged position on
+  the slave and **adopts** it instead of opening a second one. (3) An account is a master or
+  a slave, never both, and master positions carrying the copier's magic number are ignored,
+  so copies are never copied again: no chains, no loops.
+- **Safety rules.** Positions already open when a link starts are not copied
+  (`opened_before_link`), nor are positions older than `COPIER_MAX_DELAY_SECONDS`
+  (`too_old`): the copier follows new trades, it does not jump into running ones at a worse
+  price. Volumes round down, so a copy never carries more risk than the multiplier says; a
+  copy below the minimum lot is skipped. A copy that disappears from the slave (closed by
+  hand, stopped out) is not reopened. A refused order is retried up to
+  `COPIER_MAX_ATTEMPTS` times.
+- **Pausing** (`PATCH {"is_active": false}`) stops new copies, but existing copies still
+  follow their master's closes, so nothing is left open by accident.
+- **The multiplier is stored on each copy**, like the commission rate, so changing a link's
+  multiplier affects new copies only.
+- **Copies are ordinary trades.** Their deals reach the CRM through the normal trade sync,
+  and commissions are charged on them like on any other trade.
+- **Everything is visible.** `copied_positions` keeps a row per master position with its
+  `status` (`pending`, `open`, `closed`, `skipped`, `failed`) and `reason`; each link keeps its
+  last run's status; every change is pushed as a `copier_update` WebSocket event.
+
+### Running it live, and its limits
+
+- The orders go through `order_send` as market orders (`TRADE_ACTION_DEAL`), with the
+  filling type the symbol accepts and a maximum slippage of 20 points. **Algo Trading must
+  be enabled in the terminal**, or every order is refused (retcode 10027).
+- **The live trading code is tested against a stand-in for the MetaTrader5 module, not
+  against a real broker.** Try it on demo accounts first.
+- **One terminal, switching logins.** Like the sync, each step logs in and acts under one
+  lock. Fine for a few accounts; switching costs about a second each time. At scale I would
+  run one terminal per account, each driven by its own process, or put the copying inside
+  the master's terminal as an MQL5 Expert Advisor for sub-second latency.
+- **Hedging accounts.** On a netting account, positions on one symbol merge, so copies
+  follow the master's reductions only, not additions.
+- **Same symbol names on both servers.** No mapping of suffixes like `EURUSD.m`.
+- **Stop loss and take profit are not copied.** The copy closes when its master closes,
+  within one copier cycle.
+- **The age check relies on `MT5_SERVER_UTC_OFFSET_HOURS`** being right for the broker.
+- **One copier process at a time.** The unique key stops two processes from claiming the
+  same position, but recovering an interrupted claim assumes a single copier.
 
 ## How this was built
 
 Designed and written with the help of an AI coding assistant. Every design decision above
 is mine to explain, and I can walk through any part of the code.
-
