@@ -9,7 +9,7 @@ from cryptography.fernet import Fernet
 from flask import Flask
 
 from .config import Config
-from .extensions import db, migrate
+from .extensions import db, migrate, socketio
 
 log = logging.getLogger(__name__)
 
@@ -26,10 +26,32 @@ def create_app(config_object: type[Config] | None = None) -> Flask:
     db.init_app(app)
     migrate.init_app(app, db)
 
+    # Import the Socket.IO handlers BEFORE init_app. Flask-SocketIO queues handlers
+    # declared while no server exists and attaches the queue on every init_app.
+    # Imported after init_app, they would bind only to the first server ever made.
+    from .sockets import events  # noqa: F401
+
+    socketio.init_app(
+        app,
+        # Threading mode: no eventlet/gevent monkey-patching, which is a risk next to
+        # the MetaTrader5 C extension, whose calls block.
+        async_mode="threading",
+        cors_allowed_origins=app.config["CORS_ALLOWED_ORIGINS"],
+        message_queue=app.config["REDIS_URL"],
+    )
+
     from . import models  # noqa: F401  registers the tables
+    from .live_data.market_feed import MarketFeed
     from .services.mt5 import build_mt5_client
 
-    app.extensions["mt5_client"] = build_mt5_client(app.config)
+    client = build_mt5_client(app.config)
+    app.extensions["mt5_client"] = client
+    app.extensions["market_feed"] = MarketFeed(
+        socketio,
+        client,
+        interval=app.config["MARKET_DATA_INTERVAL_SECONDS"],
+        max_symbols=app.config["MAX_SYMBOLS_PER_CLIENT"],
+    )
 
     from .routes import register_blueprints
     from .utils.errors import register_error_handlers
@@ -37,6 +59,7 @@ def create_app(config_object: type[Config] | None = None) -> Flask:
     register_error_handlers(app)
     register_blueprints(app)
     return app
+
 
 def _configure_logging(app: Flask) -> None:
     if not logging.getLogger().handlers:

@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trading CRM - live feed</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; color: #1f2933; max-width: 960px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: #616e7c; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+  input, button { font: inherit; padding: 6px 10px; border: 1px solid #cbd2d9; border-radius: 6px; }
+  button { background: #2563eb; color: #fff; border-color: #2563eb; cursor: pointer; }
+  button.secondary { background: #fff; color: #1f2933; }
+  table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e4e7eb; font-variant-numeric: tabular-nums; }
+  .up { color: #0f7b3e; } .down { color: #b42318; }
+  #log { background: #f5f7fa; border-radius: 6px; padding: 8px; height: 180px; overflow: auto; font-family: ui-monospace, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Trading CRM - live feed</h1>
+<div class="muted">Status: <span id="status">connecting...</span></div>
+
+<div class="row">
+  <input id="symbols" value="EURUSD,XAUUSD" size="30" aria-label="Symbols, comma separated">
+  <button id="sub">Subscribe</button>
+  <button id="unsub" class="secondary">Unsubscribe all</button>
+  <button id="comm" class="secondary">Listen for commissions</button>
+</div>
+
+<table>
+  <thead><tr><th>Symbol</th><th>Bid</th><th>Ask</th><th>Spread</th><th>Time (UTC)</th></tr></thead>
+  <tbody id="prices"></tbody>
+</table>
+
+<h2 style="font-size:16px;margin-top:24px">Events</h2>
+<div id="log"></div>
+
+<!-- The Socket.IO browser client, from its official CDN. -->
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script>
+  const socket = io();
+  const rows = {};
+  const $ = (id) => document.getElementById(id);
+  const log = (text) => { const el = $("log"); el.textContent = new Date().toISOString().slice(11, 19) + "  " + text + "\n" + el.textContent; };
+
+  socket.on("connect", () => { $("status").textContent = "connected"; });
+  socket.on("disconnect", () => { $("status").textContent = "disconnected"; });
+  socket.on("subscribed", (d) => log("subscribed: " + (d.symbols.join(", ") || "(none)")));
+  socket.on("subscription_error", (d) => log("error: " + d.error));
+  socket.on("market_data_error", (d) => log("market data error for " + d.symbol + ": " + d.error));
+  socket.on("commissions_subscribed", (d) => log("listening for commissions (" + d.scope + ")"));
+  socket.on("commission_created", (c) => log("commission_created: trade " + c.trade_id + ", " + c.lots + " lots, $" + c.amount));
+
+  socket.on("market_data", (d) => {
+    let row = rows[d.symbol];
+    if (!row) {
+      row = document.createElement("tr");
+      row.innerHTML = "<td></td><td></td><td></td><td></td><td></td>";
+      $("prices").appendChild(row);
+      rows[d.symbol] = row;
+    }
+    const cells = row.children;
+    const previous = parseFloat(cells[1].textContent);
+    cells[0].textContent = d.symbol;
+    cells[1].textContent = d.bid;
+    cells[1].className = isNaN(previous) ? "" : (d.bid >= previous ? "up" : "down");
+    cells[2].textContent = d.ask;
+    cells[3].textContent = d.spread;
+    cells[4].textContent = d.time.slice(11, 19);
+  });
+
+  $("sub").onclick = () => {
+    const symbols = $("symbols").value.split(",").map((s) => s.trim()).filter(Boolean);
+    socket.emit("subscribe", { symbols });
+  };
+  $("unsub").onclick = () => {
+    socket.emit("unsubscribe", {});
+    Object.values(rows).forEach((r) => r.remove());
+    for (const key in rows) delete rows[key];
+  };
+  $("comm").onclick = () => socket.emit("subscribe_commissions", {});
+</script>
+</body>
+</html>
