@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from flask import Blueprint, jsonify, url_for
 
-from ..services import broker_account_service, user_service
+from ..services import broker_account_service, commission_service, user_service
 from ..utils.validation import BrokerAccountCreate, Pagination, UserCreate, paginated, parse_json, parse_query
 
 bp = Blueprint("users", __name__, url_prefix="/api/users")
@@ -42,3 +42,8 @@ def add_broker_account(user_id: int):
 def list_broker_accounts(user_id: int):
     accounts = broker_account_service.list_broker_accounts(user_id)
     return jsonify({"items": [a.to_dict() for a in accounts], "total": len(accounts)})
+
+
+@bp.get("/<int:user_id>/commissions/summary")
+def commission_summary(user_id: int):
+    return jsonify(commission_service.user_commission_summary(user_id))
