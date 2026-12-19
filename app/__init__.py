@@ -30,6 +30,12 @@ def create_app(config_object: type[Config] | None = None) -> Flask:
     from .services.mt5 import build_mt5_client
 
     app.extensions["mt5_client"] = build_mt5_client(app.config)
+
+    from .routes import register_blueprints
+    from .utils.errors import register_error_handlers
+
+    register_error_handlers(app)
+    register_blueprints(app)
     return app
 
 def _configure_logging(app: Flask) -> None:
