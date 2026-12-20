@@ -3,24 +3,19 @@
 from __future__ import annotations
 
 import logging
-import threading
-import time
-
-from flask import Flask
 
 from ..extensions import db
 from ..services.commission_service import calculate_commissions
 from ..services.mt5 import get_mt5_client
 from ..services.mt5.base import Mt5Unavailable
 from ..services.trade_sync_service import sync_all
+from .base import PeriodicWorker
 
 log = logging.getLogger(__name__)
 
 
-class SyncWorker:
-    def __init__(self, app: Flask, interval: float):
-        self.app = app
-        self.interval = interval
+class SyncWorker(PeriodicWorker):
+    name = "Sync worker"
 
     def run_once(self) -> dict:
         """One full cycle. Safe to run at any time: both steps are idempotent."""
@@ -43,14 +38,3 @@ class SyncWorker:
                 }
             finally:
                 db.session.remove()
-
-    def run(self, stop: threading.Event) -> None:
-        log.info("Sync worker started (every %ss)", self.interval)
-        while not stop.is_set():
-            started = time.monotonic()
-            try:
-                summary = self.run_once()
-                log.info("Sync cycle: %s", summary)
-            except Exception:  # noqa: BLE001  one bad cycle must not stop the worker
-                log.exception("Sync cycle failed")
-            stop.wait(max(0.0, self.interval - (time.monotonic() - started)))

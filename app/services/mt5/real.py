@@ -5,9 +5,9 @@ Two facts about that package shape this class:
 1. It talks to a terminal running on the same Windows machine, through one global
    connection per process. Two threads must never use it at the same time, so
    every call goes through one lock.
-2. A terminal is logged in to one account at a time. Fetching an account's deals
-   is therefore "log in, then read" under a single lock hold, so another thread
-   cannot switch the account between the two steps.
+2. A terminal is logged in to one account at a time. Fetching an account's deals,
+   or trading on it, is therefore "log in, then act" under a single lock hold, so
+   another thread cannot switch the account between the two steps.
 """
 
 from __future__ import annotations
@@ -15,19 +15,48 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import datetime
+from decimal import Decimal
 
-from .base import Credentials, Deal, Mt5Client, Mt5Error, Mt5LoginFailed, Mt5Unavailable, Tick, to_decimal
+from .base import (
+    ORDER_FILLING_FOK,
+    ORDER_FILLING_IOC,
+    ORDER_FILLING_RETURN,
+    ORDER_TIME_GTC,
+    ORDER_TYPE_BUY,
+    ORDER_TYPE_SELL,
+    SYMBOL_FILLING_FOK,
+    SYMBOL_FILLING_IOC,
+    TRADE_ACTION_DEAL,
+    TRADE_RETCODE_DONE,
+    TRADE_RETCODE_DONE_PARTIAL,
+    TRADE_RETCODE_INVALID,
+    Credentials,
+    Deal,
+    Mt5Client,
+    Mt5Error,
+    Mt5LoginFailed,
+    Mt5OrderRejected,
+    Mt5Unavailable,
+    OrderResult,
+    Position,
+    SymbolSpec,
+    Tick,
+    to_decimal,
+)
 
 log = logging.getLogger(__name__)
 
 # MetaTrader5.last_error() returns (code, message); 1 means success.
 RES_S_OK = 1
+# Largest price move, in points, accepted between reading the price and the fill.
+DEFAULT_DEVIATION_POINTS = 20
 
 
 class RealMt5Client(Mt5Client):
     mode = "live"
 
-    def __init__(self, terminal_path: str | None = None, timeout_ms: int = 10_000, module=None):
+    def __init__(self, terminal_path: str | None = None, timeout_ms: int = 10_000, module=None,
+                 deviation_points: int = DEFAULT_DEVIATION_POINTS):
         if module is None:
             try:
                 import MetaTrader5 as module  # noqa: N813  imported lazily: Windows-only
@@ -39,6 +68,7 @@ class RealMt5Client(Mt5Client):
         self._mt5 = module
         self._path = terminal_path
         self._timeout = timeout_ms
+        self._deviation = deviation_points
         self._lock = threading.RLock()
         self._initialized = False
         self._logged_in_as: int | None = None
@@ -110,6 +140,105 @@ class RealMt5Client(Mt5Client):
                 return None
             return Tick(symbol=symbol, bid=float(tick.bid), ask=float(tick.ask), time=int(tick.time))
 
+    # ------------------------------------------------------------------ trading
+
+    def get_positions(self, creds: Credentials) -> list[Position]:
+        with self._lock:
+            self._ensure_initialized()
+            self._login(creds)
+            raw = self._mt5.positions_get()
+            if raw is None:
+                error = self._last_error()
+                if error and error[0] == RES_S_OK:
+                    return []          # no open positions
+                self._reset()
+                raise Mt5Error(f"positions_get failed for account {creds.login}: {error}")
+            return [self._to_position(item) for item in raw]
+
+    def get_symbol_spec(self, creds: Credentials, symbol: str) -> SymbolSpec | None:
+        with self._lock:
+            self._ensure_initialized()
+            self._login(creds)
+            info = self._symbol_info(symbol)
+            if info is None:
+                return None
+            return SymbolSpec(symbol=symbol, volume_min=to_decimal(info.volume_min),
+                              volume_max=to_decimal(info.volume_max),
+                              volume_step=to_decimal(info.volume_step))
+
+    def open_position(self, creds: Credentials, *, symbol: str, side: str, volume: Decimal,
+                      magic: int, comment: str) -> OrderResult:
+        with self._lock:
+            self._ensure_initialized()
+            self._login(creds)
+            info, tick = self._symbol_info(symbol), self._mt5.symbol_info_tick(symbol)
+            if info is None or tick is None:
+                raise Mt5OrderRejected(TRADE_RETCODE_INVALID, f"Symbol {symbol} is not available")
+            buy = side == "buy"
+            return self._send({
+                "action": TRADE_ACTION_DEAL,
+                "symbol": symbol,
+                "volume": float(volume),
+                "type": ORDER_TYPE_BUY if buy else ORDER_TYPE_SELL,
+                "price": tick.ask if buy else tick.bid,     # buy at the ask, sell at the bid
+                "deviation": self._deviation,
+                "magic": magic,
+                "comment": comment,
+                "type_time": ORDER_TIME_GTC,
+                "type_filling": self._filling(info),
+            })
+
+    def close_position(self, creds: Credentials, position: Position, volume: Decimal, *,
+                       magic: int, comment: str) -> OrderResult:
+        with self._lock:
+            self._ensure_initialized()
+            self._login(creds)
+            info, tick = self._symbol_info(position.symbol), self._mt5.symbol_info_tick(position.symbol)
+            if info is None or tick is None:
+                raise Mt5OrderRejected(TRADE_RETCODE_INVALID, f"Symbol {position.symbol} is not available")
+            closing_a_buy = position.side == "buy"
+            return self._send({
+                "action": TRADE_ACTION_DEAL,
+                "position": position.ticket,     # closes this position instead of opening a new one
+                "symbol": position.symbol,
+                "volume": float(volume),
+                "type": ORDER_TYPE_SELL if closing_a_buy else ORDER_TYPE_BUY,
+                "price": tick.bid if closing_a_buy else tick.ask,
+                "deviation": self._deviation,
+                "magic": magic,
+                "comment": comment,
+                "type_time": ORDER_TIME_GTC,
+                "type_filling": self._filling(info),
+            })
+
+    def _symbol_info(self, symbol: str):
+        info = self._mt5.symbol_info(symbol)
+        if info is not None and not getattr(info, "visible", True):
+            self._mt5.symbol_select(symbol, True)    # trading needs it in Market Watch
+        return info
+
+    @staticmethod
+    def _filling(info) -> int:
+        """The order filling type the symbol accepts. A wrong one is rejected (10030)."""
+        mode = int(getattr(info, "filling_mode", 0) or 0)
+        if mode & SYMBOL_FILLING_FOK:
+            return ORDER_FILLING_FOK
+        if mode & SYMBOL_FILLING_IOC:
+            return ORDER_FILLING_IOC
+        return ORDER_FILLING_RETURN
+
+    def _send(self, request: dict) -> OrderResult:
+        result = self._mt5.order_send(request)
+        if result is None:
+            # The request never reached the trade server (bad structure, no connection).
+            error = self._last_error()
+            self._reset()
+            raise Mt5Error(f"order_send failed: {error}")
+        if result.retcode not in (TRADE_RETCODE_DONE, TRADE_RETCODE_DONE_PARTIAL):
+            raise Mt5OrderRejected(int(result.retcode), str(getattr(result, "comment", "")))
+        return OrderResult(retcode=int(result.retcode), order=int(result.order), deal=int(result.deal),
+                           volume=to_decimal(result.volume), price=to_decimal(result.price))
+
     def status(self) -> dict:
         with self._lock:
             try:
@@ -142,4 +271,17 @@ class RealMt5Client(Mt5Client):
             commission=to_decimal(getattr(item, "commission", 0)),
             swap=to_decimal(getattr(item, "swap", 0)),
             time=int(item.time),
+        )
+
+    @staticmethod
+    def _to_position(item) -> Position:
+        return Position(
+            ticket=int(item.ticket),
+            symbol=str(item.symbol),
+            type=int(item.type),
+            volume=to_decimal(item.volume),
+            price_open=to_decimal(item.price_open),
+            time=int(item.time),
+            magic=int(getattr(item, "magic", 0)),
+            comment=str(getattr(item, "comment", "")),
         )
