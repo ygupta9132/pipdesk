@@ -367,11 +367,17 @@ curl -X POST localhost:5000/api/users/2/broker-accounts -H "Content-Type: applic
 curl -X POST localhost:5000/api/copy-links -H "Content-Type: application/json" \
      -d '{"master_account_id": 1, "slave_account_id": 2, "volume_multiplier": 0.5}'
 
+# Let the copier make its first run on the new link (it runs every 2 seconds).
+# Positions already open on the master at that run are not copied, so a trade
+# opened sooner would be skipped as opened_before_link.
+sleep 3
+
 # Trade on the master as its trader would (simulator endpoint, mock mode only)
 curl -X POST localhost:5000/api/simulator/accounts/1/positions -H "Content-Type: application/json" \
      -d '{"symbol": "XAUUSD", "side": "buy", "volume": 1}'
 
-# About 2 seconds later the slave holds 0.50 lots of XAUUSD
+# After the copier's next run the slave holds 0.50 lots of XAUUSD
+sleep 3
 curl localhost:5000/api/broker-accounts/2/positions
 curl localhost:5000/api/copy-links/1/positions
 
